@@ -1,3 +1,4 @@
+import hmac
 import json
 import os
 import re
@@ -6,7 +7,7 @@ import time
 import requests
 import urllib3
 from bs4 import BeautifulSoup
-from flask import Flask, render_template_string, request
+from flask import Flask, Response, render_template_string, request
 from playwright.sync_api import sync_playwright
 
 # 關閉 SSL 不安全請求警告
@@ -22,15 +23,24 @@ HEADERS = {
     )
 }
 
-# 記憶最近搜尋過的關鍵字用的檔案
-# ⚠️ 注意：Render 免費方案的檔案系統是「暫時性」的，
-# 每次程式重新部署或休眠後醒來，這個檔案可能會被重置、歷史紀錄會消失。
-# 如果之後想要「永久」保留歷史紀錄，需要另外加裝 Render 的付費 Persistent Disk。
+# 記憶最近搜尋過的關鍵字用的檔案(跟程式放同一個資料夾)，重開程式後歷史紀錄也不會不見
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 HISTORY_FILE = os.path.join(SCRIPT_DIR, 'search_history.json')
 MAX_HISTORY = 10
 
 app = Flask(__name__)
+
+
+# ==================== 密碼保護 ====================
+@app.before_request
+def require_password():
+    password = os.environ.get('APP_PASSWORD', '')
+    auth = request.authorization
+    if password and auth and hmac.compare_digest(
+        (auth.password or '').encode(), password.encode()
+    ):
+        return None
+    return Response('需要密碼', 401, {'WWW-Authenticate': 'Basic realm="search"'})
 
 
 # ==================== 搜尋歷史紀錄 ====================
@@ -57,6 +67,7 @@ def save_history(history: list):
 
 def add_to_history(keyword: str) -> list:
     history = load_history()
+    # 如果之前搜過同一個關鍵字，先移除舊的，讓它重新排到最前面
     history = [h for h in history if h != keyword]
     history.insert(0, keyword)
     history = history[:MAX_HISTORY]
@@ -72,9 +83,19 @@ def collect_all_course_links(list_url: str = LIST_URL) -> set:
         browser = p.chromium.launch(headless=True)
         page = browser.new_page(user_agent=HEADERS['User-Agent'])
 
+        # 不載入圖片、影音、字型，減輕小型主機負擔
+        page.route(
+            '**/*',
+            lambda route: route.abort()
+            if route.request.resource_type in ('image', 'media', 'font')
+            else route.continue_(),
+        )
+
         print(f'🌐 開啟清單頁：{list_url}')
-        page.goto(list_url, wait_until='networkidle', timeout=30000)
-        page.wait_for_timeout(1500)
+        page.goto(list_url, wait_until='domcontentloaded', timeout=120000)
+        # 等課程連結真的出現
+        page.wait_for_selector('a[href*="/eduInfo1/"]', state='attached', timeout=120000)
+        page.wait_for_timeout(3000)
 
         def grab_links_on_current_page():
             hrefs = page.eval_on_selector_all(
@@ -105,7 +126,7 @@ def collect_all_course_links(list_url: str = LIST_URL) -> set:
 
                 page.wait_for_function(
                     f"document.body.innerText.includes('第{current_page}/{total_pages}頁')",
-                    timeout=15000,
+                    timeout=60000,
                 )
                 page.wait_for_timeout(1000)
 
@@ -132,7 +153,7 @@ def search_keyword_in_links(links, keyword: str, delay: float = 0.3):
         print(f'[{idx}/{total}] 掃描中: {url}')
         try:
             response = requests.get(
-                url, headers=HEADERS, timeout=10, verify=False
+                url, headers=HEADERS, timeout=30, verify=False
             )
             content_type = response.headers.get('Content-Type', '')
             if 'text/html' not in content_type:
@@ -162,7 +183,7 @@ def search_keyword_in_links(links, keyword: str, delay: float = 0.3):
     return matched_results
 
 
-# ==================== 網頁介面 ====================
+# ==================== 網頁介面(單頁：搜尋框永遠在最上面，結果顯示在下方) ====================
 PAGE_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="zh-TW">
@@ -211,7 +232,7 @@ PAGE_TEMPLATE = """
 <body>
   <div class="box">
     <h1>🩺 基層糖尿病學會課程搜尋</h1>
-    <p class="hint">輸入想搜尋的關鍵字，系統會自動掃描全部分頁的課程(頁數即時偵測)。搜尋完可以直接在這裡繼續輸入下一個關鍵字。</p>
+    <p class="hint">輸入想搜尋的關鍵字，系統會自動掃描全部分頁的課程(頁數即時偵測)。搜尋完可以直接在這裡繼續輸入下一個關鍵字，不用重開任何檔案。</p>
     <form method="POST" action="/search" onsubmit="document.getElementById('loading').style.display='block';">
       <input type="text" name="keyword" placeholder="例如：台灣腎臟醫學" value="{{ keyword or '' }}" required autofocus>
       <button type="submit">開始搜尋</button>
@@ -263,6 +284,12 @@ PAGE_TEMPLATE = """
 """
 
 
+@app.errorhandler(500)
+def show_error(e):
+    cause = getattr(e, 'original_exception', e)
+    return f'搜尋失敗（{type(cause).__name__}），請稍後再試，詳情見 Logs。', 500
+
+
 @app.route('/', methods=['GET'])
 def index():
     return render_template_string(
@@ -302,7 +329,4 @@ def search():
 
 
 if __name__ == '__main__':
-    # Render 會透過 PORT 這個環境變數告訴我們要監聽哪個埠號，
-    # host 也一定要是 0.0.0.0 才能對外接受連線(跟本機用的 127.0.0.1 不同)。
-    port = int(os.environ.get('PORT', 5000))
-    app.run(host='0.0.0.0', port=port, debug=False)
+    app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 8080)), debug=False)
